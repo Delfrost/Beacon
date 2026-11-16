@@ -1,0 +1,44 @@
+create table public.contacts(owner_id uuid references auth.users not null, contact_id uuid references auth.users not null, accepted boolean not null default false, owner_email text, contact_email text, primary key(owner_id,contact_id), check(owner_id<>contact_id));
+create table public.sessions(id uuid primary key, owner_id uuid references auth.users not null, created_at timestamptz not null default now(), ended_at timestamptz, keep boolean not null default false, delete_requested boolean not null default false);
+create table public.locations(id uuid primary key, session_id uuid references public.sessions on delete cascade not null, latitude double precision check(latitude between -90 and 90) not null, longitude double precision check(longitude between -180 and 180) not null, accuracy double precision, captured_at timestamptz not null);
+create table public.clips(id uuid primary key, session_id uuid references public.sessions on delete cascade not null, path text unique not null, created_at timestamptz not null default now());
+create table public.devices(owner_id uuid references auth.users not null, token text primary key);
+create function public.can_view(sid uuid) returns boolean language sql stable security definer set search_path=public as $$ select exists(select 1 from sessions s where s.id=sid and (s.owner_id=auth.uid() or exists(select 1 from contacts c where c.owner_id=s.owner_id and c.contact_id=auth.uid() and c.accepted))) $$;
+create function public.invite_contact(email text) returns void language plpgsql security definer set search_path=public as $$ declare target uuid; begin if auth.uid() is null then raise exception 'Sign in required'; end if; select id into target from auth.users u where lower(u.email)=lower(invite_contact.email) and email_confirmed_at is not null; if target is null then raise exception 'Contact must have a confirmed account'; end if; insert into contacts(owner_id,contact_id,owner_email,contact_email) values(auth.uid(),target,(select u.email from auth.users u where u.id=auth.uid()),lower(invite_contact.email)) on conflict do nothing; end $$;
+create function public.accept_contact(owner uuid) returns void language sql security definer set search_path=public as $$ update contacts set accepted=true where owner_id=owner and contact_id=auth.uid() $$;
+alter table contacts enable row level security; alter table sessions enable row level security; alter table locations enable row level security; alter table clips enable row level security; alter table devices enable row level security;
+create policy contacts_read on contacts for select to authenticated using(owner_id=auth.uid() or contact_id=auth.uid());
+create policy contacts_delete on contacts for delete to authenticated using(owner_id=auth.uid() or contact_id=auth.uid());
+create policy sessions_read on sessions for select to authenticated using(can_view(id));
+create policy sessions_insert on sessions for insert to authenticated with check(owner_id=auth.uid());
+create policy sessions_update on sessions for update to authenticated using(owner_id=auth.uid()) with check(owner_id=auth.uid());
+create policy locations_read on locations for select to authenticated using(can_view(session_id));
+create policy locations_insert on locations for insert to authenticated with check(exists(select 1 from sessions s where s.id=session_id and s.owner_id=auth.uid()));
+create policy clips_read on clips for select to authenticated using(can_view(session_id));
+create policy clips_insert on clips for insert to authenticated with check(exists(select 1 from sessions s where s.id=session_id and s.owner_id=auth.uid()) and path like auth.uid()::text||'/'||session_id::text||'/%');
+create policy devices_all on devices for all to authenticated using(owner_id=auth.uid()) with check(owner_id=auth.uid());
+insert into storage.buckets(id,name,public,file_size_limit,allowed_mime_types) values('clips','clips',false,52428800,array['video/mp4','video/quicktime']);
+create policy clips_upload on storage.objects for insert to authenticated with check(bucket_id='clips' and (storage.foldername(name))[1]=auth.uid()::text and exists(select 1 from sessions where id::text=(storage.foldername(name))[2] and owner_id=auth.uid()));
+create policy clips_download on storage.objects for select to authenticated using(bucket_id='clips' and exists(select 1 from clips where path=name and can_view(session_id)));
+revoke execute on function public.invite_contact(text),public.accept_contact(uuid) from public,anon;
+grant execute on function public.invite_contact(text),public.accept_contact(uuid) to authenticated;
+
+create table public.acknowledgements(session_id uuid references sessions on delete cascade,contact_id uuid references auth.users,seen_at timestamptz not null default now(),primary key(session_id,contact_id));
+alter table acknowledgements enable row level security;
+create policy ack_read on acknowledgements for select to authenticated using(can_view(session_id));
+create policy ack_write on acknowledgements for insert to authenticated with check(contact_id=auth.uid() and can_view(session_id));
+create policy ack_update on acknowledgements for update to authenticated using(contact_id=auth.uid() and can_view(session_id)) with check(contact_id=auth.uid() and can_view(session_id));
+create table public.notification_jobs(id bigint generated always as identity primary key,session_id uuid references sessions on delete cascade not null,recipient uuid references auth.users not null,event text not null,status text not null default 'queued',attempts integer not null default 0,available_at timestamptz not null default now(),unique(session_id,recipient,event));
+alter table notification_jobs enable row level security;
+create policy notification_read on notification_jobs for select to authenticated using(recipient=auth.uid() or exists(select 1 from sessions where id=session_id and owner_id=auth.uid()));
+create function public.enqueue_alerts() returns trigger language plpgsql security definer set search_path=public as $$ begin
+if TG_OP='INSERT' or (old.ended_at is null and new.ended_at is not null) then
+insert into notification_jobs(session_id,recipient,event) select new.id,contact_id,case when new.ended_at is null then 'started' else 'ended' end from contacts where owner_id=new.owner_id and accepted on conflict do nothing;
+end if;return new;end $$;
+create trigger session_alerts after insert or update on sessions for each row execute function enqueue_alerts();
+create function public.claim_notifications() returns setof notification_jobs language sql security definer set search_path=public as $$ update notification_jobs set status='processing',available_at=now()+interval '5 minutes',attempts=attempts+1 where id in(select id from notification_jobs where status in('queued','processing') and available_at<=now() and attempts<5 order by id for update skip locked limit 20) returning * $$;
+revoke all on function public.claim_notifications() from public,anon,authenticated;
+grant execute on function public.claim_notifications() to service_role;
+create function public.delete_incident(sid uuid) returns void language plpgsql security definer set search_path=public as $$ begin if not exists(select 1 from sessions where id=sid and owner_id=auth.uid()) then raise exception 'Owner required';end if;update sessions set delete_requested=true,ended_at=coalesce(ended_at,now()) where id=sid;end $$;
+revoke all on function public.delete_incident(uuid) from public,anon;
+grant execute on function public.delete_incident(uuid) to authenticated;

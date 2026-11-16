@@ -39,3 +39,16 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Private configuration and validation outputs
+.env
+**/.env
+.env.*
+!.env.example
+.validation*/
+*.mp4
+*.mov
+android.app.ActivityThread
+android.os.Looper
+java.lang.reflect.Method
+graphify-out/.graphify*
