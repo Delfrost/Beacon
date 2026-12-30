@@ -1,16 +1,23 @@
 import "react-native-url-polyfill/auto";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { createClient, processLock } from "@supabase/supabase-js";
-export const configured =
-  !!process.env.EXPO_PUBLIC_SUPABASE_URL &&
-  !!process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY;
+import { supabaseKey, supabaseUrl } from "./config";
 export const supabase = createClient(
-  process.env.EXPO_PUBLIC_SUPABASE_URL || "https://unconfigured.supabase.co",
-  process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || "unconfigured",
+  supabaseUrl || "https://unconfigured.supabase.co",
+  supabaseKey || "unconfigured",
   {
     global: {
       fetch: (input, init) =>
-        fetch(input, { ...init, signal: AbortSignal.timeout(15000) }),
+        fetch(input, {
+          ...init,
+          signal:
+            init?.signal ??
+            AbortSignal.timeout(
+              String(input).includes("/storage/v1/object/clips/")
+                ? 180000
+                : 15000,
+            ),
+        }),
     },
     auth: {
       storage: AsyncStorage,

@@ -7,7 +7,8 @@ export async function requestLocationPermission() {
 }
 
 export async function getCurrentLocation() {
-  await requestLocationPermission();
+  if (!(await Location.getForegroundPermissionsAsync()).granted)
+    throw Error("Location permission not granted");
   let timer: ReturnType<typeof setTimeout> | undefined;
   const loc = await Promise.race([
     Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
@@ -24,6 +25,7 @@ export async function getCurrentLocation() {
   return {
     latitude: loc.coords.latitude,
     longitude: loc.coords.longitude,
+    accuracy: loc.coords.accuracy,
     timestamp: loc.timestamp,
   };
 }

@@ -48,6 +48,7 @@ yarn-error.*
 .validation*/
 *.mp4
 *.mov
+!/assets/practice-clip.mp4
 android.app.ActivityThread
 android.os.Looper
 java.lang.reflect.Method

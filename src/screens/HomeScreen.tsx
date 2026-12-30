@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   AppState,
@@ -17,11 +17,20 @@ import {
 import { useAuth } from "../hooks/useAuth";
 import {
   currentSession,
+  recoverSession,
+  sessionState,
+  type SessionState,
   queueStatus,
   syncQueue,
-  endSession,
 } from "../services/session";
-import { startBackground, stopBackground } from "../services/background";
+import { stopBackground } from "../services/background";
+import * as FS from "expo-file-system/legacy";
+import PermissionSetup from "../components/PermissionSetup";
+import {
+  serializeRecording,
+  maxClipBytes,
+  minimumRecordingFreeBytes,
+} from "../services/recording";
 import PanicButton from "../components/PanicButton";
 import { getCurrentLocation } from "../services/locationService";
 import {
@@ -31,35 +40,33 @@ import {
   startSos,
 } from "../services/sosService";
 
-export default function HomeScreen() {
+export default function HomeScreen({
+  widgetPending,
+  onWidgetHandled,
+}: {
+  widgetPending?: boolean;
+  onWidgetHandled?: () => void;
+} = {}) {
   const { user } = useAuth();
   const camera = useRef<CameraView>(null);
   const active = useRef(false);
+  const ending = useRef(false);
   const locating = useRef(false);
   const [alertId, setAlertId] = useState<string | null>(null);
+  const [lifecycle, setLifecycle] = useState<SessionState>("ended");
   useEffect(() => {
     if (user) {
-      const id = currentSession(user.id);
+      const id = recoverSession(user.id);
+      const state = id ? sessionState(user.id, id) : "ended";
       setAlertId(id);
-      active.current = !!id;
+      setLifecycle(state ?? "ended");
+      active.current = state === "active" || state === "starting";
+      if (state === "interrupted") {
+        setRecordingStatus("Recording was interrupted. Resume or end the SOS.");
+        void stopBackground().catch(() => {});
+      }
     }
   }, [user?.id]);
-  useEffect(() => {
-    const timer = setInterval(() => {
-      void syncQueue()
-        .then(() => {
-          if (user) {
-            const jobs = queueStatus(user.id);
-            setCloudStatus(
-              `${jobs.length} pending sync items${jobs.some((j) => j.error) ? "; retrying failed items" : ""}. Authorities are not notified.`,
-            );
-          }
-        })
-        .catch(() => setCloudStatus("Sync unavailable; data remains queued."));
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [user?.id]);
-  const [starting, setStarting] = useState(false);
   const [cameraPermission, requestCamera] = useCameraPermissions();
   const [microphonePermission, requestMicrophone] = useMicrophonePermissions();
   const [cameraReady, setCameraReady] = useState(false);
@@ -69,6 +76,39 @@ export default function HomeScreen() {
   const [locationStatus, setLocationStatus] = useState("");
   const [recordingStatus, setRecordingStatus] = useState("");
   const [cloudStatus, setCloudStatus] = useState("");
+  const [pending, setPending] = useState<ReturnType<typeof queueStatus>>([]);
+  const [retrying, setRetrying] = useState(false);
+  const [recordAttempt, setRecordAttempt] = useState(0);
+  const [recordingCanRetry, setRecordingCanRetry] = useState(false);
+
+  const refreshPending = useCallback(() => {
+    try {
+      setPending(user ? queueStatus(user.id) : []);
+    } catch {
+      setCloudStatus("Could not read pending sync items.");
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    refreshPending();
+    const timer = setInterval(refreshPending, 5000);
+    return () => clearInterval(timer);
+  }, [refreshPending]);
+
+  const retryPending = async () => {
+    if (!user || retrying) return;
+    setRetrying(true);
+    setCloudStatus("Retrying pending sync items…");
+    try {
+      await syncQueue(user.id);
+      setCloudStatus("Sync attempted.");
+    } catch {
+      setCloudStatus("Sync unavailable; data remains queued.");
+    } finally {
+      refreshPending();
+      setRetrying(false);
+    }
+  };
 
   useEffect(() => {
     const listener = AppState.addEventListener("change", (state) => {
@@ -86,45 +126,44 @@ export default function HomeScreen() {
     return () => listener.remove();
   }, []);
 
-  const begin = async () => {
-    if (starting || active.current || !user) return;
-    setStarting(true);
+  const begin = () => {
+    if (ending.current || active.current || !user) return;
     try {
       const session = startSos(user.id);
       active.current = true;
       setAlertId(session.id);
+      setLifecycle("active");
+      setRecordingStatus("");
+      setRecordingCanRetry(false);
+      refreshPending();
       setCloudStatus("Saving alert to database…");
-      void startBackground().catch((e) => setLocationStatus(String(e)));
+      void session.background.catch((e) => setLocationStatus(String(e)));
       session.saved
         .then(() =>
-          setCloudStatus(
-            "Sync attempted. Check pending items for delivery status.",
-          ),
+          setCloudStatus("Sync attempted. View delivery status in Family."),
         )
         .catch(() =>
           setCloudStatus(
             "Alert could not be saved. Contacts and authorities have not been notified.",
           ),
         );
-      const cam = cameraPermission?.granted
-        ? cameraPermission
-        : await requestCamera();
-      const mic = microphonePermission?.granted
-        ? microphonePermission
-        : await requestMicrophone();
-      if (!cam.granted)
+      if (!cameraPermission?.granted)
         setRecordingStatus(
-          "Camera or microphone permission denied; recording is unavailable.",
+          "Camera permission unavailable. Enable it to record.",
         );
     } catch (error) {
       Alert.alert("Could not start SOS", String(error));
-    } finally {
-      setStarting(false);
     }
   };
 
   useEffect(() => {
-    if (!alertId) return;
+    if (!widgetPending || !foreground || !user || ending.current) return;
+    begin();
+    onWidgetHandled?.();
+  }, [widgetPending, foreground, user?.id, lifecycle]);
+
+  useEffect(() => {
+    if (!alertId || lifecycle !== "active" || !foreground) return;
     let cancelled = false;
     const update = async () => {
       if (locating.current) return;
@@ -138,10 +177,11 @@ export default function HomeScreen() {
           location.latitude,
           location.longitude,
           location.timestamp,
+          location.accuracy,
         );
         if (!cancelled)
           setLocationStatus(
-            `Location saved: ${location.latitude.toFixed(5)}, ${location.longitude.toFixed(5)}`,
+            `Location queued at ${new Date(location.timestamp).toLocaleTimeString()} · accuracy ${location.accuracy === null ? "unknown" : Math.round(location.accuracy) + " m"}`,
           );
       } catch {
         if (!cancelled)
@@ -158,11 +198,12 @@ export default function HomeScreen() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [alertId]);
+  }, [alertId, lifecycle, foreground]);
 
   useEffect(() => {
     if (
       !alertId ||
+      lifecycle !== "active" ||
       !user ||
       !foreground ||
       !cameraReady ||
@@ -172,42 +213,68 @@ export default function HomeScreen() {
     let cancelled = false;
     const record = async () => {
       try {
-        setRecordingStatus("Recording video and audio…");
-        const result = await camera.current?.recordAsync({
-          maxDuration: 30,
-          maxFileSize: 40 * 1024 * 1024,
-        });
-        if (result?.uri) {
-          void saveRecording(user.id, alertId, result.uri)
-            .then((status) => setRecordingStatus(status))
-            .catch(() =>
+        while (
+          !cancelled &&
+          active.current &&
+          AppState.currentState === "active"
+        ) {
+          if (
+            (await FS.getFreeDiskStorageAsync()) < minimumRecordingFreeBytes
+          ) {
+            if (!cancelled) {
+              setRecordingCanRetry(true);
               setRecordingStatus(
-                "Could not save the recording on this device.",
-              ),
-            );
-        } else if (!cancelled) {
-          setRecordingStatus("Recording stopped unexpectedly.");
-          return;
-        }
-        if (!cancelled && active.current && AppState.currentState === "active")
-          void record();
-        else if (!cancelled && active.current)
+                "Storage is low. Recording paused; free space and retry.",
+              );
+            }
+            return;
+          }
+          if (cancelled || !active.current || !camera.current) return;
+          setRecordingCanRetry(false);
           setRecordingStatus(
-            "Recording stopped when the app left the foreground.",
+            `Recording video${microphonePermission?.granted ? " and audio" : " (muted)"}…`,
           );
+          const capturedAt = Date.now();
+          const result = await camera.current.recordAsync({
+            maxDuration: 30,
+            maxFileSize: maxClipBytes,
+          });
+          if (!result?.uri) {
+            if (!cancelled) {
+              setRecordingCanRetry(true);
+              setRecordingStatus(
+                "Recording stopped unexpectedly. Retry recording.",
+              );
+            }
+            return;
+          }
+          const status = await saveRecording(
+            user.id,
+            alertId,
+            result.uri,
+            capturedAt,
+          );
+          refreshPending();
+          if (!cancelled) setRecordingStatus(status);
+        }
       } catch {
-        setRecordingStatus(
-          "Recording failed. Check camera, microphone, and storage permissions.",
-        );
+        if (!cancelled) {
+          setRecordingCanRetry(true);
+          setRecordingStatus(
+            "Recording or local save failed. Check device storage and retry.",
+          );
+        }
       }
     };
-    void record();
+    void serializeRecording(record);
     return () => {
       cancelled = true;
       camera.current?.stopRecording();
     };
   }, [
     alertId,
+    lifecycle,
+    recordAttempt,
     cameraReady,
     foreground,
     cameraPermission?.granted,
@@ -223,21 +290,29 @@ export default function HomeScreen() {
         text: "End SOS",
         style: "destructive",
         onPress: () => {
+          if (!user || ending.current) return;
+          ending.current = true;
           active.current = false;
-          if (user) endSession(user.id, alertId);
+          setLifecycle("ending");
           camera.current?.stopRecording();
-          void stopBackground().catch(() =>
-            setLocationStatus(
-              "Background service could not stop; session collection has ended.",
-            ),
-          );
-          void syncQueue().catch(() =>
-            setCloudStatus(
-              "Could not mark the alert as ended in the database.",
-            ),
-          );
-          setAlertId(null);
-          setCameraReady(false);
+          void finishSos(user.id, alertId)
+            .catch(() =>
+              setLocationStatus(
+                "Could not finish SOS cleanly. Check device status.",
+              ),
+            )
+            .finally(() => {
+              ending.current = false;
+              const remaining = currentSession(user.id);
+              setAlertId(remaining);
+              const state = remaining
+                ? sessionState(user.id, remaining)
+                : "ended";
+              active.current = state === "active" || state === "starting";
+              setLifecycle(state ?? "ended");
+              setCameraReady(false);
+              refreshPending();
+            });
         },
       },
     ]);
@@ -246,38 +321,104 @@ export default function HomeScreen() {
   return (
     <ScrollView contentContainerStyle={styles.container}>
       <Text style={styles.title}>
-        {alertId ? "SOS session active" : "Start an SOS session"}
+        {alertId ? `SOS session ${lifecycle}` : "Start an SOS session"}
       </Text>
       {!alertId && <PanicButton onPress={begin} />}
-      {starting && <Text>Requesting permissions…</Text>}
-      {alertId && !cameraPermission?.granted && (
+      {!alertId && (
+        <PermissionSetup
+          cameraPermission={cameraPermission?.granted ?? false}
+          microphonePermission={microphonePermission?.granted ?? false}
+          requestCamera={requestCamera}
+          requestMicrophone={requestMicrophone}
+        />
+      )}
+      {lifecycle === "interrupted" && (
+        <Button title="Resume SOS" onPress={begin} />
+      )}
+      {alertId && lifecycle === "active" && !cameraPermission?.granted && (
         <Button
           title="Enable SOS camera"
           onPress={() => {
-            void requestCamera().then(() => requestMicrophone());
+            void requestCamera()
+              .then(async (permission) => {
+                if (
+                  permission.granted &&
+                  active.current &&
+                  !microphonePermission?.granted
+                )
+                  await requestMicrophone();
+              })
+              .catch(() =>
+                setRecordingStatus(
+                  "Permission request unavailable. Check device settings.",
+                ),
+              );
           }}
         />
       )}
-      {alertId && foreground && cameraPermission?.granted && (
-        <CameraView
-          ref={camera}
-          style={styles.camera}
-          facing="back"
-          mode="video"
-          mute={!microphonePermission?.granted}
-          onCameraReady={() => setCameraReady(true)}
+      {alertId &&
+        lifecycle === "active" &&
+        foreground &&
+        cameraPermission?.granted && (
+          <CameraView
+            ref={camera}
+            style={styles.camera}
+            facing="back"
+            mode="video"
+            mute={!microphonePermission?.granted}
+            onCameraReady={() => setCameraReady(true)}
+          />
+        )}
+      {!!cloudStatus && <Text style={styles.note}>{cloudStatus}</Text>}
+      <Text style={styles.note} accessibilityLiveRegion="polite">
+        {pending.length} pending sync items ·{" "}
+        {pending.filter((job) => job.kind === "clip").length} pending recordings
+        {pending.some((job) => job.error) ? " · Retry needed" : ""}
+      </Text>
+      {pending.length > 0 && (
+        <Button
+          title={retrying ? "Retrying…" : "Retry pending uploads and sync"}
+          disabled={retrying}
+          onPress={() => void retryPending()}
         />
       )}
-      {!!cloudStatus && <Text style={styles.note}>{cloudStatus}</Text>}
+      {pending.some(
+        (job) =>
+          job.kind === "clip" &&
+          /remote upload failed:.*(?:quota|storage limit|insufficient storage)/i.test(
+            job.error ?? "",
+          ),
+      ) && (
+        <Text style={styles.note}>
+          Remote storage limit reached. Local recordings remain queued.
+        </Text>
+      )}
       {!!locationStatus && <Text style={styles.note}>{locationStatus}</Text>}
       {!!recordingStatus && <Text style={styles.note}>{recordingStatus}</Text>}
+      {alertId &&
+        lifecycle === "active" &&
+        foreground &&
+        recordingCanRetry &&
+        cameraPermission?.granted && (
+          <Button
+            title="Retry recording"
+            onPress={() => {
+              setRecordingCanRetry(false);
+              setRecordAttempt((n) => n + 1);
+            }}
+          />
+        )}
       {alertId && (
         <>
           <Text style={styles.note}>
             Keep the app open: recording and location updates can stop in the
             background.
           </Text>
-          <Button title="End SOS" onPress={end} />
+          <Button
+            title="End SOS"
+            disabled={lifecycle === "ending"}
+            onPress={end}
+          />
         </>
       )}
       <View style={styles.call}>

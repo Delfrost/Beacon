@@ -4,11 +4,45 @@ Private React Native / Expo 58 app: SOS activation, background location when all
 foreground recording, durable SQLite retry queue, Supabase private clips, trusted
 contacts, map, clip playback/export, push worker, and Android/iOS home-screen widgets.
 
-## Configure
+See [SOS_STATUS.md](SOS_STATUS.md) for the implementation order, progress checklist,
+and release checkpoints.
+
+## Practice with dummy data
+
+From the `beacon` app directory, run `npm run web -- --localhost` and open the URL Expo prints.
+Use Node 22.13+ and run `npm ci` first if dependencies are missing. The browser
+always opens practice mode. On Android and iOS it opens when Supabase credentials
+are missing or `EXPO_PUBLIC_BEACON_MODE=practice` is set before starting Metro.
+
+1. As **Owner**, select **Start test SOS** and **Capture test location and clip**.
+   Simulate start push acceptance and open the simulated family alert. As
+   **Family contact**, play a sample clip and select **I've seen this**.
+2. Switch to **Unrelated account** to verify that the incident is hidden. As
+   **Owner**, revoke family access and check the family view again. Reinvite the
+   contact and accept the invitation from their view to restore access.
+3. As **Owner**, simulate going offline and end the SOS. The owner's view ends
+   immediately. Reload to check that the ended incident and queued changes persist.
+   Simulate reconnection and select **Sync now** to update the family contact's view.
+4. Use **Show test scenarios** to toggle permissions, storage limits and upload
+   failures. Capture additional samples, pause and resume capture, and advance
+   the clock to inspect location age. Restore upload service and sync to make
+   queued clips visible to the family contact.
+5. View the incident summary as an authorized account. As Owner, keep the ended
+   incident or remove Keep and simulate expiry.
+
+Practice mode holds one incident at a time in local app or browser storage. The
+coordinates, clip, account roles and sync results are fictional. Your camera,
+microphone, GPS, and notification permissions are unused. No Supabase, Docker,
+or native build is needed for browser testing.
+
+## Configure live services later
+
+When you're ready for database testing, use the local Supabase and Docker steps
+under **Run and verify**. The hosted setup below is for the family device pilot.
 
 1. Use Node 22.13+ (project-local Node is installed for npm scripts). Run `npm ci`.
-2. Create a free Supabase project. Run `supabase/migrations/202611160001_family.sql`
-   in its SQL editor. Do not run against an unrelated database. Firebase is no longer
+2. Create a free Supabase project. Apply the SQL files in `supabase/migrations/` in filename order
+   in its SQL editor (including the 17 November audit migration). Do not run against an unrelated database. Firebase is no longer
    used; existing Firebase data is left intact and is not migrated.
 3. Disable public sign-ups in Supabase Auth. Create each pilot account through the
    dashboard with a password and confirmed email (or complete the invitation flow). Users must
@@ -39,7 +73,7 @@ The map polls every ten seconds; device location requests target thirty seconds.
 OS scheduling, battery restrictions, force-stop and network conditions can delay them.
 
 Install Supabase CLI and start Docker to run `supabase start` and `supabase test db`.
-The SQL access tests require the migration above in the local database.
+The SQL access tests require all migrations above in the local database.
 
 ## Data and free-tier limits
 
